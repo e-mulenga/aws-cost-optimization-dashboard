@@ -1,0 +1,137 @@
+name: deploy
+
+# Plan on every pull request (read-only role). Apply from main or a manual run through a protected GitHub environment.
+# Authentication is GitHub OIDC through the Landing Zone identity provider: no stored AWS keys.
+#
+# Per GitHub environment (dev, test, prod) set these environment VARIABLES (not secrets, nothing here is sensitive):
+#   AWS_PLAN_ROLE_ARN / AWS_APPLY_ROLE_ARN  output "github_deploy_roles" of the first (local) apply
+#   AWS_REGION                              Landing Zone primary Region (af-south-1)
+#   TF_STATE_BUCKET / TF_STATE_REGION       Landing Zone state bucket and its Region
+#   TFVARS                                  contents of environments/<env>/terraform.tfvars
+
+on:
+  pull_request:
+    paths:
+      - "**.tf"
+      - "datasets/**"
+      - "queries/**"
+      - "modules/**"
+      - "environments/**"
+      - ".github/workflows/deploy.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        options: [dev, test, prod]
+        default: dev
+
+concurrency:
+  group: deploy-${{ github.event_name }}-${{ github.event.inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~> 1.13"
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Prepare configuration
+        run: scripts/ci-config.sh dev
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+          TFVARS: ${{ vars.TFVARS }}
+
+      - run: scripts/tf.sh dev init -input=false
+
+      - name: Plan
+        run: scripts/tf.sh dev plan -input=false -lock-timeout=5m -no-color -out=plan.tfplan | tee plan.txt
+
+      - name: Comment the plan
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (fs.existsSync('plan.txt')) {
+              const plan = fs.readFileSync('plan.txt', 'utf8').split('\n').slice(-40).join('\n');
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: context.issue.number,
+                body: '### Plan (dev)\n```\n' + plan + '\n```'
+              });
+            }
+
+  apply:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~> 1.13"
+          terraform_wrapper: false
+
+      - uses: aws-actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: |
+          if [ -d tests ]; then
+            python3 -I -m unittest discover -s tests
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Prepare configuration
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          TF_STATE_REGION: ${{ vars.TF_STATE_REGION }}
+          TFVARS: ${{ vars.TFVARS }}
+        run: scripts/ci-config.sh "${ENVIRONMENT}"
+
+      - name: Init
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
+        run: scripts/tf.sh "${ENVIRONMENT}" init -input=false
+
+      - name: Apply
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
+        run: scripts/tf.sh "${ENVIRONMENT}" apply -input=false -auto-approve -lock-timeout=10m
+
+      - name: Show outputs
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}
+        run: scripts/tf.sh "${ENVIRONMENT}" output

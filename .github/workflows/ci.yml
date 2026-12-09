@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~> 1.13"
+          terraform_wrapper: false
+
+      - run: terraform fmt -check -recursive
+
+      - name: Validate (no backend, no credentials)
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install --upgrade pip boto3
+
+      - name: Run unit tests
+        run: |
+          if [ -d tests ]; then
+            python3 -I -m unittest discover -s tests -v
+          fi
+
+      - name: Syntax-check shell scripts
+        run: |
+          for f in scripts/*.sh; do
+            [ -e "$f" ] && bash -n "$f"
+          done

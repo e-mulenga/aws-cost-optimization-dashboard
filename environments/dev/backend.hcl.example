@@ -1,0 +1,6 @@
+# Copy to backend.hcl (git-ignored). Use the Landing Zone's Terraform state bucket.
+# The key (aws-cost-optimization-dashboard/<env>.tfstate) is set by scripts/tf.sh.
+bucket       = "<landing-zone-state-bucket>"
+region       = "<landing-zone-state-bucket-region>"
+use_lockfile = true
+encrypt      = true
